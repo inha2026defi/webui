@@ -144,9 +144,13 @@
   <h2><span class="n">1</span> 에이전트의 지갑 연결</h2>
   <p class="lead">에이전트도 지갑을 가집니다. 오늘은 여러분의 MetaMask 가 그 역할을 합니다.</p>
   <div class="row">
+    <select id="walletPick" class="hidden"></select>
     <button id="btnConnect">Connect Wallet</button>
     <button id="btnNet" class="ghost hidden">Base Sepolia 로 전환</button>
     <span id="walletInfo" class="muted">연결되지 않음</span>
+  </div>
+  <div id="multiWarn" class="note amber hidden">
+    지갑 확장 프로그램이 여러 개 감지되었습니다. 왼쪽 목록에서 <strong>MetaMask</strong> 를 고른 뒤 연결하세요.
   </div>
   <div id="netWarn" class="note red hidden">
     서명을 받으려면 네트워크가 <strong>Base Sepolia</strong> 여야 합니다. 위 버튼을 누르면 자동으로 추가·전환됩니다.
@@ -313,25 +317,64 @@ function j(obj, highlight){
   return s;
 }
 
+/* ── 0. 지갑 탐색 (EIP-6963) ──
+   확장 프로그램이 여러 개면 window.ethereum 이 엉뚱한 지갑을 가리킬 수 있습니다.
+   그 상태로 서명을 요청하면 "code 4100 (권한 없음)" 이 납니다.         */
+const wallets = [];   // { info, provider }
+
+window.addEventListener("eip6963:announceProvider", (e)=>{
+  if (wallets.some(w => w.info.uuid === e.detail.info.uuid)) return;
+  wallets.push(e.detail);
+  renderWalletPicker();
+});
+window.dispatchEvent(new Event("eip6963:requestProvider"));
+
+function renderWalletPicker(){
+  const sel = $("walletPick");
+  sel.innerHTML = wallets.map((w,i)=>'<option value="'+i+'">'+esc(w.info.name)+'</option>').join("");
+  // MetaMask 가 있으면 기본 선택
+  const mm = wallets.findIndex(w => (w.info.rdns||"").includes("metamask") || /metamask/i.test(w.info.name));
+  if (mm >= 0) sel.value = String(mm);
+  const many = wallets.length > 1;
+  sel.classList.toggle("hidden", !many);
+  $("multiWarn").classList.toggle("hidden", !many);
+}
+
+/** 지금 쓸 provider 를 돌려줍니다. */
+function pickEth(){
+  if (wallets.length){
+    const i = Number($("walletPick").value || 0);
+    return wallets[i]?.provider || wallets[0].provider;
+  }
+  return window.ethereum;   // EIP-6963 미지원 지갑용 폴백
+}
+
+let eth = null;   // 선택된 provider
+
 /* ── 1. 지갑 ── */
 $("btnConnect").onclick = async ()=>{
   try{
-    if (!window.ethereum){ $("walletInfo").textContent = "MetaMask 를 찾을 수 없습니다."; return; }
-    provider = new ethers.BrowserProvider(window.ethereum);
-    await provider.send("eth_requestAccounts", []);
-    signer  = await provider.getSigner();
-    account = await signer.getAddress();
+    eth = pickEth();
+    if (!eth){ $("walletInfo").textContent = "지갑 확장 프로그램을 찾을 수 없습니다."; return; }
+
+    const accts = await eth.request({ method:"eth_requestAccounts" });
+    account = accts[0];
+    provider = new ethers.BrowserProvider(eth);
+    signer   = await provider.getSigner(account);
+
     await refreshNet();
-    window.ethereum.on?.("chainChanged", ()=>location.reload());
-    window.ethereum.on?.("accountsChanged", ()=>location.reload());
+    eth.on?.("chainChanged",    ()=>location.reload());
+    eth.on?.("accountsChanged", ()=>location.reload());
   }catch(e){ $("walletInfo").textContent = "연결 실패: " + (e.shortMessage || e.message); }
 };
 
 async function refreshNet(){
   const net = await provider.getNetwork();
   const ok  = Number(net.chainId) === CHAIN_ID;
+  const wname = wallets.length ? (wallets[Number($("walletPick").value||0)]?.info.name || "") : "";
   $("walletInfo").innerHTML =
     '<span class="pill '+(ok?'ok">Base Sepolia':'warn">chainId '+net.chainId)+'</span> ' +
+    (wname ? esc(wname)+" · " : "") +
     account.slice(0,6)+"…"+account.slice(-4);
   $("netWarn").classList.toggle("hidden", ok);
   $("btnNet").classList.toggle("hidden", ok);
@@ -341,10 +384,10 @@ async function refreshNet(){
 
 $("btnNet").onclick = async ()=>{
   try{
-    await window.ethereum.request({ method:"wallet_switchEthereumChain", params:[{chainId:CHAIN_HEX}] });
+    await eth.request({ method:"wallet_switchEthereumChain", params:[{chainId:CHAIN_HEX}] });
   }catch(e){
     if (e.code === 4902 || /Unrecognized chain/i.test(e.message||"")){
-      await window.ethereum.request({ method:"wallet_addEthereumChain", params:[{
+      await eth.request({ method:"wallet_addEthereumChain", params:[{
         chainId: CHAIN_HEX,
         chainName: "Base Sepolia",
         nativeCurrency: { name:"Ether", symbol:"ETH", decimals:18 },
@@ -399,9 +442,20 @@ $("btnSign").onclick = async ()=>{
   try{
     $("signHint").textContent = "서명 요청 중…";
 
+    // 서명 직전에 권한 있는 계정을 다시 확인합니다.
+    // 연결 이후 계정이 바뀌었거나 권한이 풀렸으면 code 4100 이 납니다.
+    const fresh = await eth.request({ method:"eth_requestAccounts" });
+    if (!fresh || !fresh.length) throw new Error("지갑에서 계정을 가져오지 못했습니다.");
+    if (fresh[0].toLowerCase() !== (account||"").toLowerCase()){
+      account = fresh[0];
+      signer  = await provider.getSigner(account);
+      await refreshNet();
+    }
+    const signAs = fresh[0];
+
     const now = Math.floor(Date.now()/1000);
     auth = {
-      from:        account,
+      from:        signAs,
       to:          PAY_TO,
       value:       AMOUNT,
       validAfter:  "0",
@@ -436,10 +490,24 @@ $("btnSign").onclick = async ()=>{
       message: auth
     };
 
-    signature = await window.ethereum.request({
-      method: "eth_signTypedData_v4",
-      params: [account.toLowerCase(), JSON.stringify(typedData)]
-    });
+    // 지갑마다 받아들이는 형태가 달라 세 가지를 차례로 시도합니다.
+    const attempts = [
+      ["문자열 payload",      ()=>eth.request({ method:"eth_signTypedData_v4", params:[signAs, JSON.stringify(typedData)] })],
+      ["객체 payload",        ()=>eth.request({ method:"eth_signTypedData_v4", params:[signAs, typedData] })],
+      ["ethers signTypedData",()=>signer.signTypedData(domain, types, auth)],
+    ];
+    let lastErr = null;
+    for (const [label, run] of attempts){
+      try{
+        signature = await run();
+        if (signature){ console.log("[x402] 서명 성공 —", label); break; }
+      }catch(err){
+        console.warn("[x402] 서명 시도 실패 —", label, err);
+        if (err.code === 4001) throw err;        // 사용자가 취소한 것은 재시도하지 않음
+        lastErr = err;
+      }
+    }
+    if (!signature) throw lastErr || new Error("서명을 받지 못했습니다.");
 
     $("pre4").innerHTML =
       '<span class="c">// MetaMask 가 실제로 서명한 내용 (EIP-712)</span>\n' +

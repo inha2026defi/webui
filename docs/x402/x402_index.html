@@ -55,6 +55,12 @@
   }
   input{flex:1; min-width:200px}
   input.addr{font-family:"Courier New",monospace; font-size:13px}
+  textarea{
+    width:100%; min-height:110px; resize:vertical;
+    font-family:"Courier New",monospace; font-size:12.5px; line-height:1.6;
+    padding:12px 14px; border:1px solid var(--line); border-radius:10px;
+    background:#fff; color:var(--ink); word-break:break-all;
+  }
 
   button{
     font-family:inherit; font-size:14px; font-weight:700; cursor:pointer;
@@ -236,8 +242,14 @@
   <h2><span class="n">6</span> 결과와 영수증 <span class="pill sim">정산은 시뮬레이션</span></h2>
   <div id="out6" class="hidden">
     <pre id="pre6"></pre>
+    <div class="note lav">
+      영수증과 데이터가 <strong>같은 응답 하나</strong>에 들어 있습니다. 다만 자리가 다릅니다 —
+      영수증은 <strong>헤더</strong>, 데이터는 <strong>본문</strong>입니다.
+      이렇게 나눈 덕분에 <strong>API 의 응답 형식은 한 글자도 바뀌지 않습니다.</strong>
+      결제를 모르는 기존 클라이언트도 본문만 읽으면 그대로 동작합니다.
+    </div>
     <div class="note red">
-      위 <code>txHash</code> 는 <strong>이 페이지가 만들어낸 가짜 값</strong>입니다.
+      위 <code>transaction</code> 값은 <strong>이 페이지가 만들어낸 가짜 값</strong>입니다.
       실제로 체인에 전송된 것이 없으므로 익스플로러에서 조회되지 않습니다.
       진짜 정산은 facilitator 가 서명을 받아 <code>transferWithAuthorization</code> 을 체인에 브로드캐스트할 때 일어납니다.
     </div>
@@ -264,7 +276,7 @@
     <ul style="margin:8px 0 0; padding-left:20px; font-size:13px; color:#4A4566">
       <li>서버의 402 응답 (이 페이지가 만들어냄)</li>
       <li>facilitator 의 검증과 정산</li>
-      <li>체인 전송과 txHash</li>
+      <li>체인 전송과 트랜잭션 해시</li>
       <li>잔고 변화 — <strong>아무것도 움직이지 않음</strong></li>
     </ul>
   </div>
@@ -279,6 +291,33 @@
   <div class="note lav">
     이것이 EIP-3009 가 해주는 일입니다. 일반 ERC-20 전송이라면 보내는 사람이 직접 트랜잭션을 내야 하고,
     그러려면 네이티브 토큰(ETH)이 필요합니다. 에이전트에게 두 종류의 자산을 관리시키지 않아도 되는 것이 큰 차이입니다.
+  </div>
+</div>
+
+<!-- 부록 · base64 디코더 -->
+<div class="card">
+  <h2>부록 · base64 디코더 <span class="tagline">— 헤더 안을 직접 열어보기</span></h2>
+  <p class="lead">
+    <code>X-PAYMENT</code> 나 <code>X-PAYMENT-RESPONSE</code> 값을 붙여넣으면 원래 내용을 보여줍니다.
+    헤더 이름(<code>X-PAYMENT:</code>)이 앞에 붙어 있어도 됩니다.
+  </p>
+  <div class="row" style="margin-bottom:10px">
+    <button id="btnFillReq"  class="ghost small">이 페이지의 X-PAYMENT 넣기</button>
+    <button id="btnFillRes"  class="ghost small">X-PAYMENT-RESPONSE 넣기</button>
+    <button id="btnClearB64" class="ghost small">지우기</button>
+  </div>
+  <textarea id="b64in" placeholder="eyJ4NDAyVmVyc2lvbiI6Mi..." spellcheck="false"></textarea>
+  <div class="row" style="margin-top:10px">
+    <button id="btnDecode">디코딩</button>
+    <button id="btnEncode" class="ghost">거꾸로 인코딩</button>
+    <span id="b64hint" class="muted"></span>
+  </div>
+  <pre id="b64out" class="hidden"></pre>
+  <div class="note amber">
+    base64 는 <strong>암호가 아니라 글자 바꾸기</strong>입니다. 누구나 되돌릴 수 있습니다.
+    결제 정보를 헤더에 담을 때 base64 를 쓰는 이유는 숨기기 위해서가 아니라,
+    JSON 에 들어 있는 줄바꿈·따옴표 같은 글자가 HTTP 헤더를 깨뜨리지 않게 하기 위해서입니다.
+    내용을 지키는 것은 base64 가 아니라 <strong>서명</strong>입니다.
   </div>
 </div>
 
@@ -300,7 +339,7 @@ const AMOUNT     = "10000";                                          // 0.01 USD
 const RESOURCE   = "https://api.inha-defi.example/v1/price?pair=INHA/IUSD";
 
 let provider, signer, account;
-let auth = null, signature = null, paymentHeader = null;
+let auth = null, signature = null, paymentHeader = null, lastReceiptB64 = null;
 
 const $ = (id)=>document.getElementById(id);
 const esc = (s)=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;");
@@ -564,8 +603,7 @@ function showResult(){
     success: true,
     network: "eip155:84532",
     payer: account,
-    txHash: fakeTx + "   // ← 시뮬레이션 값",
-    note: "이 페이지는 정산을 수행하지 않습니다"
+    transaction: fakeTx
   };
   const data = {
     pair: "INHA/IUSD",
@@ -573,13 +611,24 @@ function showResult(){
     source: "SimpleDEX",
     timestamp: new Date().toISOString()
   };
+  const receiptB64 = btoa(unescape(encodeURIComponent(JSON.stringify(receipt))));
+  lastReceiptB64 = receiptB64;
 
   $("pre6").innerHTML =
+    '<span class="c">// ── 응답 헤더 ─────────────────────────────────────</span>\n' +
     'HTTP/1.1 <span class="hl">200 OK</span>\n' +
     'Content-Type: application/json\n' +
-    '<span class="hl">X-PAYMENT-RESPONSE:</span> <span class="c">(base64 영수증)</span>\n\n' +
-    '<span class="c">// 디코딩한 영수증</span>\n' + j(receipt) + '\n\n' +
-    '<span class="c">// 에이전트가 원하던 데이터</span>\n' + j(data);
+    'Content-Length: ' + JSON.stringify(data).length + '\n' +
+    '<span class="hl">X-PAYMENT-RESPONSE:</span> ' + esc(receiptB64.slice(0,60)) + '…' +
+      '   <span class="c">← 결제 영수증</span>\n' +
+    '\n' +
+    '<span class="c">// ↑ 빈 줄 하나가 헤더와 본문의 경계입니다</span>\n' +
+    '\n' +
+    '<span class="c">// ── 응답 본문 : API 가 원래 돌려주는 데이터 ──────</span>\n' +
+    j(data) + '\n\n\n' +
+    '<span class="c">// ── X-PAYMENT-RESPONSE 를 base64 디코딩하면 ──────</span>\n' +
+    j(receipt) + '\n' +
+    '<span class="c">//    transaction 은 이 페이지가 만들어낸 가짜 값입니다</span>';
   $("out6").classList.remove("hidden");
   $("hint6").classList.add("hidden");
   $("card6").classList.add("done");
@@ -588,13 +637,123 @@ function showResult(){
 
 /* ── 리셋 ── */
 $("btnReset").onclick = ()=>{
-  auth = signature = paymentHeader = null;
+  auth = signature = paymentHeader = lastReceiptB64 = null;
   ["out402","out3","out4","out5","out6"].forEach(id=>$(id).classList.add("hidden"));
   ["hint3","hint6"].forEach(id=>$(id).classList.remove("hidden"));
   ["card2","card4","card5","card6"].forEach(id=>$(id).classList.remove("done"));
   $("btnSign").disabled = true;  $("signHint").textContent  = "3단계를 먼저 실행하세요.";
   $("btnRetry").disabled = true; $("retryHint").textContent = "4단계를 먼저 실행하세요.";
   window.scrollTo({top:0, behavior:"smooth"});
+};
+
+/* ──────────────────────────────────────────────
+   부록 · base64 디코더
+   ────────────────────────────────────────────── */
+
+/* UTF-8 안전 변환 (한글이 섞여 있어도 깨지지 않게) */
+function b64encodeUtf8(str){
+  return btoa(unescape(encodeURIComponent(str)));
+}
+function b64decodeUtf8(b64){
+  return decodeURIComponent(escape(atob(b64)));
+}
+
+/* 붙여넣은 값 정리:
+   - "X-PAYMENT:" 같은 헤더 이름이 앞에 붙어 있으면 떼어냄
+   - 공백·줄바꿈 제거
+   - URL-safe base64(-, _) 를 표준 문자로 바꾸고 = 패딩 보정 */
+function cleanB64(raw){
+  let s = String(raw).trim();
+  s = s.replace(/^\s*x-payment(-response)?\s*:\s*/i, "");
+  s = s.replace(/\s+/g, "");
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4 !== 0) s += "=";
+  return s;
+}
+
+function b64show(html, hint){
+  $("b64out").innerHTML = html;
+  $("b64out").classList.remove("hidden");
+  $("b64hint").textContent = hint || "";
+}
+
+$("btnDecode").onclick = ()=>{
+  const raw = $("b64in").value;
+  if (!raw.trim()){
+    b64show('<span class="c">// 먼저 base64 값을 붙여넣으세요.</span>', "");
+    return;
+  }
+  let text;
+  try{
+    text = b64decodeUtf8(cleanB64(raw));
+  }catch(e){
+    b64show(
+      '<span class="c">// base64 로 읽을 수 없는 값입니다.</span>\n' +
+      '<span class="c">// 값 전체를 복사했는지, 중간이 잘리지 않았는지 확인해 보세요.</span>',
+      "디코딩 실패"
+    );
+    return;
+  }
+  /* JSON 이면 보기 좋게, 아니면 글자 그대로 */
+  try{
+    const obj = JSON.parse(text);
+    b64show(
+      '<span class="c">// base64 를 풀면 아래 JSON 이 나옵니다</span>\n' + j(obj),
+      "JSON · " + text.length + "자"
+    );
+  }catch(e){
+    b64show(
+      '<span class="c">// JSON 은 아니지만 글자는 이렇게 들어 있습니다</span>\n' + esc(text),
+      "텍스트 · " + text.length + "자"
+    );
+  }
+};
+
+$("btnEncode").onclick = ()=>{
+  const raw = $("b64in").value;
+  if (!raw.trim()){
+    b64show('<span class="c">// 인코딩할 내용을 입력하세요.</span>', "");
+    return;
+  }
+  let out;
+  try{
+    out = b64encodeUtf8(raw.trim());
+  }catch(e){
+    b64show('<span class="c">// 인코딩할 수 없는 값입니다.</span>', "인코딩 실패");
+    return;
+  }
+  b64show(
+    '<span class="c">// 위 내용을 base64 로 바꾸면 이렇게 됩니다 (헤더에 실리는 모습)</span>\n' +
+    esc(out),
+    "base64 · " + out.length + "자"
+  );
+};
+
+$("btnFillReq").onclick = ()=>{
+  if (!paymentHeader){
+    $("b64hint").textContent = "아직 X-PAYMENT 가 없습니다. 5단계까지 먼저 실행하세요.";
+    return;
+  }
+  $("b64in").value = paymentHeader;
+  $("b64hint").textContent = "5단계에서 만든 X-PAYMENT 값을 넣었습니다.";
+  $("btnDecode").click();
+};
+
+$("btnFillRes").onclick = ()=>{
+  if (!lastReceiptB64){
+    $("b64hint").textContent = "아직 X-PAYMENT-RESPONSE 가 없습니다. 6단계를 먼저 실행하세요.";
+    return;
+  }
+  $("b64in").value = lastReceiptB64;
+  $("b64hint").textContent = "6단계 응답의 X-PAYMENT-RESPONSE 값을 넣었습니다.";
+  $("btnDecode").click();
+};
+
+$("btnClearB64").onclick = ()=>{
+  $("b64in").value = "";
+  $("b64out").classList.add("hidden");
+  $("b64out").innerHTML = "";
+  $("b64hint").textContent = "";
 };
 </script>
 </body>

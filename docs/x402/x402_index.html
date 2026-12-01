@@ -419,7 +419,27 @@ $("btnSign").onclick = async ()=>{
       { name:"nonce",       type:"bytes32" }
     ]};
 
-    signature = await signer.signTypedData(domain, types, auth);
+    // MetaMask 에 직접 요청합니다. 라이브러리를 거치면 지갑이 돌려준
+    // 에러가 가려져서("could not coalesce error") 원인을 알 수 없습니다.
+    const typedData = {
+      types: {
+        EIP712Domain: [
+          { name:"name",              type:"string"  },
+          { name:"version",           type:"string"  },
+          { name:"chainId",           type:"uint256" },
+          { name:"verifyingContract", type:"address" }
+        ],
+        ...types
+      },
+      primaryType: "TransferWithAuthorization",
+      domain,
+      message: auth
+    };
+
+    signature = await window.ethereum.request({
+      method: "eth_signTypedData_v4",
+      params: [account.toLowerCase(), JSON.stringify(typedData)]
+    });
 
     $("pre4").innerHTML =
       '<span class="c">// MetaMask 가 실제로 서명한 내용 (EIP-712)</span>\n' +
@@ -433,7 +453,17 @@ $("btnSign").onclick = async ()=>{
     $("btnRetry").disabled = false;
     $("retryHint").textContent = "이제 헤더에 담아 다시 보냅니다.";
   }catch(e){
-    $("signHint").innerHTML = '<span class="status red">서명 취소 또는 실패: ' + esc(e.shortMessage || e.message) + '</span>';
+    console.error("[x402] 서명 실패 원본 에러:", e);
+    const parts = [];
+    if (e.code !== undefined)  parts.push("code " + e.code);
+    if (e.message)             parts.push(e.message);
+    if (e.data?.message)       parts.push(e.data.message);
+    if (e.error?.message && e.error.message !== e.message) parts.push(e.error.message);
+    const msg = parts.join(" · ") || "알 수 없는 오류";
+    const rejected = e.code === 4001 || /reject|denied|사용자/i.test(msg);
+    $("signHint").innerHTML =
+      '<span class="status red">' + (rejected ? "서명을 취소했습니다." : "서명 실패: " + esc(msg)) + '</span>' +
+      (rejected ? "" : '<br><span class="muted">브라우저 콘솔(F12)에 원본 에러가 찍혀 있습니다.</span>');
   }
 };
 
